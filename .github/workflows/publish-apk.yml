@@ -1,0 +1,172 @@
+name: Build and publish APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: APK versionName (for example 1.0.0-beta.3)
+        required: true
+        default: 1.0.0-beta.3
+        type: string
+      version_code:
+        description: APK versionCode (must increase for installable updates)
+        required: true
+        default: "3"
+        type: string
+      tag:
+        description: Release tag. Leave empty to build without publishing a release.
+        required: false
+        default: v1.0.0-beta.3
+        type: string
+      prerelease:
+        description: Mark the GitHub release as a pre-release
+        required: true
+        default: true
+        type: boolean
+      draft:
+        description: Create the GitHub release as a draft
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build debug APK and publish release
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Validate inputs
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "version_name may only contain letters, digits, dots, underscores, and dashes." >&2
+            exit 1
+          fi
+          if [[ ! "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "version_code must be a positive integer." >&2
+            exit 1
+          fi
+          if [[ -n "$TAG" && ! "$TAG" =~ ^v?[A-Za-z0-9._-]+$ ]]; then
+            echo "tag must be a valid tag name, optionally prefixed with v." >&2
+            exit 1
+          fi
+
+      - name: Run unit tests
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: ./gradlew testDebugUnitTest --no-daemon -PversionName="$VERSION_NAME" -PversionCode="$VERSION_CODE"
+
+      - name: Build debug APK
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: ./gradlew assembleDebug --no-daemon -PversionName="$VERSION_NAME" -PversionCode="$VERSION_CODE"
+
+      - name: Prepare release files
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          APK_SOURCE="app/build/outputs/apk/debug/app-debug.apk"
+          ASSET_NAME="on3dmr-${VERSION_NAME}-arm64-v8a-debug.apk"
+          mkdir -p dist
+          cp "$APK_SOURCE" "dist/$ASSET_NAME"
+          (cd dist && sha256sum "$ASSET_NAME" > "$ASSET_NAME.sha256")
+          SHA256="$(cut -d' ' -f1 "dist/$ASSET_NAME.sha256")"
+          cat > dist/release-notes.md <<EOF
+          This release was prepared by an AI agent (OpenHands) on behalf of holly-h4rt.
+
+          ## on3dmr ${VERSION_NAME} (arm64-v8a debug)
+
+          Debug APK built from commit ${GITHUB_SHA}.
+
+          ### Install
+
+          Download the APK and sideload it on an arm64 Android device:
+
+          adb install -r ${ASSET_NAME}
+
+          - Package: com.on3dmr.app
+          - Version: ${VERSION_NAME} (versionCode ${VERSION_CODE})
+          - minSdk: 26
+          - targetSdk: 34
+          - ABI: arm64-v8a only
+          - SHA-256: ${SHA256}
+
+          ### Notes
+
+          - This is a debug build, not a Play Store release.
+          - DRM-protected DASH and SAMPLE-AES HLS are rejected.
+          - Separate audio/video tracks are downloaded as separate files; they are not muxed.
+          EOF
+          echo "ASSET_NAME=$ASSET_NAME" >> "$GITHUB_ENV"
+          echo "SHA256=$SHA256" >> "$GITHUB_ENV"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: on3dmr-${{ inputs.version_name }}-arm64-v8a-debug
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          args=(
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "on3dmr ${VERSION_NAME} (arm64-v8a debug)"
+            --notes-file dist/release-notes.md
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          if [[ "$DRAFT" == "true" ]]; then
+            args+=(--draft)
+          fi
+          gh release create "$TAG" "dist/${ASSET_NAME}" "dist/${ASSET_NAME}.sha256" "${args[@]}"

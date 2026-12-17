@@ -1,0 +1,237 @@
+name: Build unsigned release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: Optional versionName override (for example 1.0.0-rc.1)
+        required: false
+        default: ""
+        type: string
+      version_code:
+        description: Optional versionCode override (positive integer)
+        required: false
+        default: ""
+        type: string
+      mock_sign:
+        description: Sign the release APK with a temporary mock key for install testing
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches:
+      - main
+    paths:
+      - "app/**"
+      - "gradle/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - "gradle/libs.versions.toml"
+      - ".github/workflows/build-unsigned-release.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "app/**"
+      - "gradle/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - "gradle/libs.versions.toml"
+      - ".github/workflows/build-unsigned-release.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-unsigned-release:
+    name: Build unsigned release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Validate optional version overrides
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$VERSION_NAME" && ! "$VERSION_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "version_name may only contain letters, digits, dots, underscores, and dashes." >&2
+            exit 1
+          fi
+          if [[ -n "$VERSION_CODE" && ! "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "version_code must be a positive integer." >&2
+            exit 1
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build unsigned release APK
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          args=(--no-daemon assembleRelease)
+          if [[ -n "$VERSION_NAME" ]]; then
+            args+=("-PversionName=$VERSION_NAME")
+          fi
+          if [[ -n "$VERSION_CODE" ]]; then
+            args+=("-PversionCode=$VERSION_CODE")
+          fi
+          ./gradlew "${args[@]}"
+
+      - name: Prepare unsigned artifact
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$APK"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          AAPT="$BUILD_TOOLS/aapt"
+
+          if "$APKSIGNER" verify "$APK" >/dev/null 2>&1; then
+            echo "Expected an unsigned APK, but apksigner reports a valid signature." >&2
+            exit 1
+          fi
+
+          VERSION_NAME="$("$AAPT" dump badging "$APK" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")"
+          VERSION_CODE="$("$AAPT" dump badging "$APK" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p")"
+          if [[ -z "$VERSION_NAME" || -z "$VERSION_CODE" ]]; then
+            echo "Could not read versionName/versionCode from $APK." >&2
+            exit 1
+          fi
+          ASSET_NAME="on3dmr-${VERSION_NAME}-arm64-v8a-unsigned-release.apk"
+          SHA256="$(sha256sum "$APK" | cut -d' ' -f1)"
+
+          mkdir -p dist
+          cp "$APK" "dist/$ASSET_NAME"
+          (cd dist && sha256sum "$ASSET_NAME" > "$ASSET_NAME.sha256")
+          cat > dist/release-info.txt <<EOF
+          on3dmr ${VERSION_NAME} (${VERSION_CODE}) unsigned release
+          Commit: ${GITHUB_SHA}
+          Package: com.on3dmr.app
+          ABI: arm64-v8a
+          minSdk: 26
+          targetSdk: 34
+          SHA-256: ${SHA256}
+          EOF
+
+          echo "ASSET_NAME=$ASSET_NAME" >> "$GITHUB_ENV"
+          echo "SHA256=$SHA256" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+
+      - name: Sign with temporary mock key
+        if: github.event_name == 'workflow_dispatch' && inputs.mock_sign
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          UNSIGNED_APK="dist/$ASSET_NAME"
+          SIGNED_ASSET_NAME="${ASSET_NAME%-unsigned-release.apk}-mock-signed.apk"
+          SIGNED_APK="dist/$SIGNED_ASSET_NAME"
+          MOCK_KEYSTORE="$RUNNER_TEMP/on3dmr-mock.keystore"
+          MOCK_ALIAS="on3dmr-mock"
+          MOCK_PASS="$(openssl rand -hex 24)"
+          trap 'rm -f "$MOCK_KEYSTORE"' EXIT
+
+          keytool -genkeypair -noprompt \
+            -keystore "$MOCK_KEYSTORE" \
+            -storetype PKCS12 \
+            -storepass "$MOCK_PASS" \
+            -keypass "$MOCK_PASS" \
+            -alias "$MOCK_ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 3650 \
+            -dname "CN=on3dmr Mock,O=on3dmr,C=US"
+
+          "$APKSIGNER" sign \
+            --ks "$MOCK_KEYSTORE" \
+            --ks-key-alias "$MOCK_ALIAS" \
+            --ks-pass "pass:$MOCK_PASS" \
+            --key-pass "pass:$MOCK_PASS" \
+            --out "$SIGNED_APK" \
+            "$UNSIGNED_APK"
+
+          "$APKSIGNER" verify --print-certs "$SIGNED_APK"
+          CERT_SHA256="$("$APKSIGNER" verify --print-certs "$SIGNED_APK" | awk -F': ' '/certificate SHA-256 digest/ {print $2; exit}')"
+          if [[ -z "$CERT_SHA256" ]]; then
+            echo "Could not read the mock signing certificate fingerprint." >&2
+            exit 1
+          fi
+
+          (cd dist && sha256sum "$SIGNED_ASSET_NAME" > "$SIGNED_ASSET_NAME.sha256")
+          cat >> dist/release-info.txt <<EOF
+          Mock-signed APK: ${SIGNED_ASSET_NAME}
+          Mock certificate SHA-256: ${CERT_SHA256}
+          Mock signing key: generated per run, for local testing only
+          EOF
+
+          echo "MOCK_SIGNED_APK=$SIGNED_ASSET_NAME" >> "$GITHUB_ENV"
+          echo "MOCK_CERT_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
+
+      - name: Upload unsigned release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: on3dmr-unsigned-release-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Write workflow summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## Unsigned release APK"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | ${VERSION_NAME} (${VERSION_CODE}) |"
+            echo "| Commit | ${GITHUB_SHA} |"
+            echo "| Unsigned APK | ${ASSET_NAME} |"
+            echo "| SHA-256 | ${SHA256} |"
+            if [[ -n "${MOCK_SIGNED_APK:-}" ]]; then
+              echo "| Mock-signed APK | ${MOCK_SIGNED_APK} |"
+              echo "| Mock certificate SHA-256 | ${MOCK_CERT_SHA256:-unknown} |"
+            fi
+            echo ""
+            echo "The unsigned APK is not installable as-is."
+            if [[ -n "${MOCK_SIGNED_APK:-}" ]]; then
+              echo "The mock-signed APK is for local testing only. Its key is generated per run and must not be used for distribution."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
